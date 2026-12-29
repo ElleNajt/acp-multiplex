@@ -292,6 +292,46 @@ func (p *Proxy) routeResponseToFrontend(env *Envelope, line []byte) {
 		log.Printf("send to frontend %d: %.100s", pr.frontend.id, string(rewritten))
 	}
 	pr.frontend.Send(rewritten)
+	if env.Error == nil && env.Result != nil && (pr.method == "session/set_config_option" || pr.method == "session/set_model") {
+		p.shareSessionConfig(pr, env.Result)
+	}
+}
+
+// Only the requester sees the result. Preserve the agent's full option list
+// for peers and replay, since changing a model may also change other options.
+func (p *Proxy) shareSessionConfig(pr *PendingRequest, result json.RawMessage) {
+	var params struct {
+		SessionID string `json:"sessionId"`
+		ModelID   string `json:"modelId"`
+	}
+	if json.Unmarshal(pr.params, &params) != nil || params.SessionID == "" {
+		return
+	}
+	var update map[string]any
+	if pr.method == "session/set_model" {
+		if params.ModelID == "" {
+			return
+		}
+		// Legacy set_model returns an empty object and has no standard update.
+		update = map[string]any{"sessionUpdate": "current_model_update", "currentModelId": params.ModelID}
+	} else {
+		var response struct {
+			Options []json.RawMessage `json:"configOptions"`
+		}
+		if json.Unmarshal(result, &response) != nil || response.Options == nil {
+			return
+		}
+		update = map[string]any{"sessionUpdate": "config_option_update", "configOptions": response.Options}
+	}
+	line, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0", "method": "session/update",
+		"params": map[string]any{"sessionId": params.SessionID, "update": update},
+	})
+	if err != nil {
+		return
+	}
+	p.cache.AddUpdate(line)
+	p.broadcastExcept(line, pr.frontend)
 }
 
 // routeReverseCall routes an agent-initiated request to the appropriate frontend(s).
